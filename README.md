@@ -127,15 +127,18 @@ responses. Add `-no-color=true` to disable colored output. Flags `-target` and
 The proxy will forward traffic to the target and log each request/response pair
 using the format shown above.
 
-Each response marker shows the status and the time from sending the request upstream until the full response arrived (for protocol upgrades and event streams, until the headers arrived; for bodies over the 1 MB log limit, until the first 1 MB arrived), for example `--- RESPONSE 3 (200 OK, 134ms) ---`. If the upstream cannot be reached or the response breaks off, the entry reads `--- RESPONSE 3 (upstream error: ..., 2ms) ---` instead, and `--- RESPONSE 3 (client canceled, 5ms) ---` if the client disconnected first. Every request has a matching response entry. A body over the log limit is streamed, so if it breaks off after the first 1 MB, the upstream error is logged as a second entry with the same number.
+Each response marker shows the status and the time from sending the request upstream until the full response arrived (for protocol upgrades and event streams, until the headers arrived; for bodies over the 1 MB log limit, until the first 1 MB arrived; for streamed responses, until the client received them), for example `--- RESPONSE 3 (200 OK, 134ms) ---`. If the upstream cannot be reached or the response breaks off, the entry reads `--- RESPONSE 3 (upstream error: ..., 2ms) ---` instead, and `--- RESPONSE 3 (client canceled, 5ms) ---` if the client disconnected first. Every request has a matching response entry. If a body that is already being streamed to the client breaks off, or the client disconnects, the reason is logged as a second entry with the same number.
+
+A response without a `Content-Length`, such as NDJSON, JSON Lines or a chunked watch, reaches the client as it arrives. Its log entry, with the body, is written when the response ends or passes 1 MB. If you do not see an entry for a long time, the stream is still open.
 
 ## Known limitations
 
-- **Response bodies are buffered up to the 1 MB log limit** before being
-  forwarded; the rest of a larger body streams through. Protocol upgrades
-  (WebSocket, `101 Switching Protocols`), `text/event-stream` responses, and any
-  response when `-responses=false` is set are streamed straight through without
-  any buffering.
+- **Response bodies with a `Content-Length` are buffered up to the 1 MB log
+  limit** before being forwarded; the rest of a larger body streams through.
+  Nothing else is held back: not responses without a `Content-Length`, protocol
+  upgrades (WebSocket, `101 Switching Protocols`), `text/event-stream` responses,
+  or any response when `-responses=false` is set. The bodies of protocol upgrades
+  and event streams are not logged.
 - **Request bodies are buffered too**, up to the 1 MB log limit, and the upstream
   request is not sent until that much has arrived. Streaming or interactive
   uploads are therefore delayed. Run with `-requests=false` to skip the capture
