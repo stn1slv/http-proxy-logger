@@ -1,4 +1,6 @@
-# HTTP Proxy Logger
+<p align="center">
+  <img src=".img/banner.png" alt="http-proxy-logger: readable HTTP traffic in your terminal" width="800">
+</p>
 
 HTTP Proxy Logger is a small reverse proxy that prints incoming HTTP requests
 and outgoing responses to stdout. Bodies compressed with `gzip`, `deflate`, or `br`
