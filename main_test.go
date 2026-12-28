@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
@@ -13,10 +14,13 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -1239,6 +1243,138 @@ func TestRoundTripLogsStreamedBodyFailure(t *testing.T) {
 	markers := regexp.MustCompile(`--- RESPONSE (\d+) \(`).FindAllStringSubmatch(out, -1)
 	if len(markers) != 2 || markers[0][1] != markers[1][1] {
 		t.Errorf("want the response and its failure under one counter, got %v", markers)
+	}
+}
+
+func TestProxyForwardsStreamedRecordsAsTheyArrive(t *testing.T) {
+	// The upstream sends the second record only after the client has received the
+	// first one, which would deadlock if the proxy waited for the whole body.
+	setNoColor(t, true)
+	setBool(t, &logRequests, false)
+	setBool(t, &logResponses, true)
+	logs := captureLog(t)
+
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"n\":1}\n")
+		_ = http.NewResponseController(w).Flush()
+		<-release
+		_, _ = io.WriteString(w, "{\"n\":2}\n")
+	}))
+	defer upstream.Close()
+	defer releaseOnce()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(&httputil.ReverseProxy{
+		Transport: DebugTransport{},
+		Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
+	})
+	defer proxy.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(proxy.URL)
+	if err != nil {
+		t.Fatalf("no response while the stream was open: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body := bufio.NewReader(resp.Body)
+	if line, err := body.ReadString('\n'); err != nil || line != "{\"n\":1}\n" {
+		t.Fatalf("first record = %q, %v", line, err)
+	}
+	releaseOnce()
+	rest, err := io.ReadAll(body)
+	if err != nil || string(rest) != "{\"n\":2}\n" {
+		t.Fatalf("remaining records = %q, %v", rest, err)
+	}
+
+	proxy.Close() // waits for the handler, so the log is complete
+	out := logs.String()
+	if n := strings.Count(out, "--- RESPONSE "); n != 1 {
+		t.Errorf("response logged %d times, want 1; log:\n%s", n, out)
+	}
+	for _, want := range []string{"(200 OK, ", "Transfer-Encoding: chunked", "{\"n\":1}\n{\"n\":2}"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log does not contain %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestRoundTripLogsInterruptedStream(t *testing.T) {
+	// What arrived before the interruption is logged, then the reason, both under
+	// the same counter.
+	broken := errors.New("connection reset")
+	tests := []struct {
+		name       string
+		body       io.Reader
+		consume    func(io.ReadCloser) error
+		wantReason string
+	}{
+		{
+			name: "upstream breaks off",
+			body: io.MultiReader(strings.NewReader("first"), iotest.ErrReader(broken)),
+			consume: func(body io.ReadCloser) error {
+				if _, err := io.ReadAll(body); !errors.Is(err, broken) {
+					return fmt.Errorf("read error = %w, want %w", err, broken)
+				}
+				return body.Close()
+			},
+			wantReason: "(upstream error: connection reset, ",
+		},
+		{
+			name: "client goes away",
+			body: strings.NewReader("first second"),
+			consume: func(body io.ReadCloser) error {
+				if _, err := io.ReadFull(body, make([]byte, len("first"))); err != nil {
+					return err
+				}
+				return body.Close()
+			},
+			wantReason: "(client canceled, ",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setNoColor(t, true)
+			setBool(t, &logRequests, false)
+			setBool(t, &logResponses, true)
+			logs := captureLog(t)
+
+			upstream := &countingBody{Reader: tt.body}
+			got, err := roundTripCanned(t, &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Proto:      "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+				Header:        http.Header{"Content-Type": {"text/plain"}},
+				ContentLength: -1,
+				Body:          upstream,
+			})
+			if err != nil {
+				t.Fatalf("RoundTrip failed: %v", err)
+			}
+			if err := tt.consume(got.Body); err != nil {
+				t.Fatal(err)
+			}
+			if upstream.closeCount != 1 {
+				t.Errorf("upstream body closed %d times, want exactly 1", upstream.closeCount)
+			}
+
+			out := logs.String()
+			markers := regexp.MustCompile(`--- RESPONSE (\d+) \(`).FindAllStringSubmatch(out, -1)
+			if len(markers) != 2 || markers[0][1] != markers[1][1] {
+				t.Fatalf("want two entries under one counter, got %v; log:\n%s", markers, out)
+			}
+			response, reason := strings.Index(out, "\r\n\r\nfirst\n"), strings.Index(out, tt.wantReason)
+			if response < 0 || reason < response {
+				t.Errorf("want the received part and then %q, got:\n%s", tt.wantReason, out)
+			}
+		})
 	}
 }
 

@@ -340,18 +340,21 @@ func formatElapsed(d time.Duration) string {
 	return d.Round(time.Millisecond).String()
 }
 
-// logResponse logs the incoming response. Pass a nil body for responses that are
-// streamed straight through to the client. elapsed is the time since the request
-// was sent upstream.
-func logResponse(response *http.Response, body []byte, counter int64, elapsed time.Duration) {
-	var headers []byte
-	if dump, err := httputil.DumpResponse(response, false); err != nil {
-		headers = fmt.Appendf(nil, "[failed to dump response headers: %v]\r\n\r\n", err)
-	} else {
-		headers = append(highlightHeaders(bytes.TrimSuffix(dump, []byte("\r\n\r\n")), false), []byte("\r\n\r\n")...)
+// dumpResponseHeaders renders the status line and headers of a response. It must
+// run before RoundTrip returns, because httputil.ReverseProxy then removes the
+// hop-by-hop headers from the same response.
+func dumpResponseHeaders(response *http.Response) []byte {
+	dump, err := httputil.DumpResponse(response, false)
+	if err != nil {
+		return fmt.Appendf(nil, "[failed to dump response headers: %v]\r\n\r\n", err)
 	}
+	return append(highlightHeaders(bytes.TrimSuffix(dump, []byte("\r\n\r\n")), false), []byte("\r\n\r\n")...)
+}
 
-	line := wrapColor(fmt.Sprintf("--- RESPONSE %d (%s, %s) ---", counter, response.Status, formatElapsed(elapsed)), colorResMarker)
+// logResponse logs the incoming response with the given rendered headers and
+// body. elapsed is the time since the request was sent upstream.
+func logResponse(status string, headers, body []byte, counter int64, elapsed time.Duration) {
+	line := wrapColor(fmt.Sprintf("--- RESPONSE %d (%s, %s) ---", counter, status, formatElapsed(elapsed)), colorResMarker)
 	log.Printf("%s %s\n\n%s%s\n\n", coloredTime(time.Now(), colorResMarker), line, headers, body)
 }
 
@@ -367,24 +370,61 @@ func logResponseError(err error, counter int64, elapsed time.Duration) {
 	log.Printf("%s %s\n\n", coloredTime(time.Now(), color), line)
 }
 
-// streamErrorLogger logs the first read error of a streamed response body under
-// the response's counter. The failure happens after RoundTrip has returned, so
-// otherwise only httputil.ReverseProxy would report it, without the counter.
-// Only the proxy's copy loop reads the body, so no locking is needed.
-type streamErrorLogger struct {
-	r       io.Reader
-	counter int64
-	start   time.Time
-	logged  bool
+// streamedBody hands a response body to the client as it arrives and logs it on
+// the way. While logBody is set, it keeps a copy of what was read and calls
+// logBody once: when the body ends, breaks off, is closed early or passes the
+// log limit. A failure is then logged as a second entry under the same counter.
+// It happens after RoundTrip has returned, so otherwise only
+// httputil.ReverseProxy would report it, without the counter.
+//
+// Only the proxy's copy loop reads and closes the body, so no locking is needed.
+type streamedBody struct {
+	io.ReadCloser
+	counter  int64
+	start    time.Time
+	captured []byte
+	logBody  func(captured []byte) // nil once the response entry is logged
+	done     bool                  // the end of the body or a failure has been seen
 }
 
-func (s *streamErrorLogger) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) && !s.logged {
-		s.logged = true
-		logResponseError(err, s.counter, time.Since(s.start))
+func (s *streamedBody) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	if s.logBody != nil {
+		// One byte over the limit is enough to know that the body is too large.
+		s.captured = append(s.captured, p[:min(n, maxLogBodySize+1-len(s.captured))]...)
+		if err != nil || len(s.captured) > maxLogBodySize {
+			s.logCaptured()
+		}
+	}
+	if err != nil {
+		s.finish(err)
 	}
 	return n, err
+}
+
+// Close reports a body that is closed before its end as canceled by the client:
+// the copy loop stops early only when it can no longer write to the client.
+func (s *streamedBody) Close() error {
+	s.logCaptured()
+	s.finish(context.Canceled)
+	return s.ReadCloser.Close()
+}
+
+// logCaptured logs the response entry unless that has already happened.
+func (s *streamedBody) logCaptured() {
+	if s.logBody != nil {
+		s.logBody(s.captured)
+		s.logBody, s.captured = nil, nil
+	}
+}
+
+// finish records the end of the body and logs err when it is a failure. Only the
+// first call counts, so a repeated read or the final Close adds no entry.
+func (s *streamedBody) finish(err error) {
+	if !s.done && !errors.Is(err, io.EOF) {
+		logResponseError(err, s.counter, time.Since(s.start))
+	}
+	s.done = true
 }
 
 // RoundTrip implements the http.RoundTripper interface.
@@ -419,12 +459,30 @@ func (t DebugTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		// The body is the hijacked connection. httputil.ReverseProxy requires it
 		// to remain an io.ReadWriteCloser, and reading it would block until the
 		// peer disconnects.
-		logResponse(response, []byte("[connection upgraded: body not captured]"), counter, time.Since(start))
+		logResponse(response.Status, dumpResponseHeaders(response), []byte("[connection upgraded: body not captured]"), counter, time.Since(start))
 		return response, nil
 	case isEventStream(response):
-		// Buffering an event stream would withhold every event until the
-		// upstream closed the connection.
-		logResponse(response, []byte("[event stream: body not captured]"), counter, time.Since(start))
+		// An event stream can stay open for hours, so it is logged when it starts
+		// rather than when it ends.
+		logResponse(response.Status, dumpResponseHeaders(response), []byte("[event stream: body not captured]"), counter, time.Since(start))
+		return response, nil
+	}
+
+	status, headers := response.Status, dumpResponseHeaders(response)
+	contentEncoding, contentType := response.Header.Get("Content-Encoding"), response.Header.Get("Content-Type")
+
+	if response.ContentLength < 0 && response.Body != http.NoBody {
+		// A body of unknown length may be a live stream, such as NDJSON or a chunked
+		// watch. Reading it here would withhold every record until the upstream
+		// closed the connection, so it is logged while the client reads it.
+		response.Body = &streamedBody{
+			ReadCloser: response.Body, counter: counter, start: start,
+			logBody: func(captured []byte) {
+				// Measured before formatting, as below.
+				elapsed := time.Since(start)
+				logResponse(status, headers, formatBodyForLog(captured, -1, contentEncoding, contentType), counter, elapsed)
+			},
+		}
 		return response, nil
 	}
 
@@ -450,11 +508,10 @@ func (t DebugTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	} else {
 		// Only the prefix was read, so the full size is known only from the header.
 		wireSize = response.ContentLength
-		rest := &streamErrorLogger{r: origBody, counter: counter, start: start}
-		response.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(head), rest), Closer: origBody}
+		rest := &streamedBody{ReadCloser: origBody, counter: counter, start: start}
+		response.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(head), rest), Closer: rest}
 	}
-	logResponse(response, formatBodyForLog(head, wireSize,
-		response.Header.Get("Content-Encoding"), response.Header.Get("Content-Type")), counter, elapsed)
+	logResponse(status, headers, formatBodyForLog(head, wireSize, contentEncoding, contentType), counter, elapsed)
 	return response, nil
 }
 
