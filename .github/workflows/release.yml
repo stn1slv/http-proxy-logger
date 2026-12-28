@@ -69,6 +69,8 @@ jobs:
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           generate_release_notes: true
+          # Keep the notes that were written by hand and add the generated list below them.
+          append_body: true
           files: |
             http-proxy-logger-linux-amd64
             http-proxy-logger-linux-arm64
